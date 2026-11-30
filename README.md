@@ -1,2 +1,2 @@
-Get-AppxProvisionedPackage -Online |
-Where-Object {$_.DisplayName -like "*Slack*"}
+Get-ADComputer -Identity "HOSTNAME" -Properties DistinguishedName |
+Select-Object -ExpandProperty DistinguishedName
