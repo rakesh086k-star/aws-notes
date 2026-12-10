@@ -10,38 +10,47 @@ param(
 $ErrorActionPreference = "Stop"
 
 try {
-    # 1. Connect to Azure
+    # Connect to Azure
     Import-Module Az.Accounts -ErrorAction Stop
     Import-Module Az.Compute -ErrorAction Stop
 
     Connect-AzAccount -Identity -ErrorAction Stop | Out-Null
 
-    # 2. Guest VM script
+    # Script to execute inside target VM
     $GuestScript = @'
 $ErrorActionPreference = "Stop"
 
 try {
-    # Validate TPM
+    # 1. Validate TPM
     $TPM = Get-Tpm
 
     if (-not $TPM.TpmPresent -or -not $TPM.TpmReady) {
-        throw "TPM is not present or not ready."
+        throw "TPM is not ready."
     }
 
-    # Read C drive BitLocker status
+    # 2. Read current BitLocker status
     $Volume = Get-BitLockerVolume -MountPoint "C:" -ErrorAction Stop
     $CurrentStatus = [string]$Volume.VolumeStatus
 
-    # Check existing protectors
+    # 3. Check existing Recovery Password protector
     $RecoveryProtector = $Volume.KeyProtector |
-        Where-Object { $_.KeyProtectorType -eq "RecoveryPassword" } |
+        Where-Object {
+            $_.KeyProtectorType -eq "RecoveryPassword"
+        } |
         Select-Object -First 1
 
+    # 4. Check existing TPM protector
     $TPMProtector = $Volume.KeyProtector |
-        Where-Object { $_.KeyProtectorType -eq "Tpm" } |
+        Where-Object {
+            $_.KeyProtectorType -eq "Tpm"
+        } |
         Select-Object -First 1
 
-    # Add Recovery Password protector only if missing
+    if (-not $TPMProtector) {
+        throw "TPM protector missing. Stopping safely."
+    }
+
+    # 5. Add Recovery Password only if missing
     if (-not $RecoveryProtector) {
         Add-BitLockerKeyProtector `
             -MountPoint "C:" `
@@ -51,21 +60,18 @@ try {
         $Volume = Get-BitLockerVolume -MountPoint "C:"
 
         $RecoveryProtector = $Volume.KeyProtector |
-            Where-Object { $_.KeyProtectorType -eq "RecoveryPassword" } |
+            Where-Object {
+                $_.KeyProtectorType -eq "RecoveryPassword"
+            } |
             Select-Object -First 1
     }
 
     if (-not $RecoveryProtector -or
         [string]::IsNullOrWhiteSpace($RecoveryProtector.RecoveryPassword)) {
-        throw "Recovery Password protector is not available."
+        throw "Recovery Password protector unavailable."
     }
 
-    # Do not create another TPM protector
-    if (-not $TPMProtector) {
-        throw "TPM protector is missing. No encryption started."
-    }
-
-    # Create recovery key file
+    # 6. Save recovery key locally
     $Folder = "C:\Temp"
     New-Item -Path $Folder -ItemType Directory -Force | Out-Null
 
@@ -83,70 +89,59 @@ Generated UTC: $([DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss"))
 
     Set-Content -Path $KeyFile -Value $KeyContent -Encoding UTF8 -Force
 
-    # Restrict file permissions to SYSTEM and Administrators
+    # 7. Secure recovery file permissions
     & icacls.exe $KeyFile /inheritance:r /grant:r `
         "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
 
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to set Recovery Key file permissions."
+        throw "Could not secure Recovery Key file."
     }
 
     if (-not (Test-Path $KeyFile) -or
-        (Get-Item $KeyFile).Length -le 0) {
-        throw "Recovery Key file was not created correctly."
+        (Get-Item $KeyFile).Length -eq 0) {
+        throw "Recovery Key file verification failed."
     }
 
-    # Start encryption only when fully decrypted
+    # 8. Start encryption only if fully decrypted
     if ($CurrentStatus -eq "FullyDecrypted") {
 
         $ManageBde = "$env:SystemRoot\System32\manage-bde.exe"
 
-        $StdOut = "C:\Temp\BitLocker-Enable-Output.txt"
-        $StdErr = "C:\Temp\BitLocker-Enable-Error.txt"
+        $CommandOutput = & $ManageBde `
+            -on C: `
+            -usedspaceonly `
+            -skiphardwaretest 2>&1 | Out-String
 
-        # Same command tested manually on the VM
-        $Process = Start-Process `
-            -FilePath $ManageBde `
-            -ArgumentList "-on C: -usedspaceonly -em aes256 -skiphardwaretest" `
-            -Wait `
-            -PassThru `
-            -NoNewWindow `
-            -RedirectStandardOutput $StdOut `
-            -RedirectStandardError $StdErr
+        $BdeExitCode = $LASTEXITCODE
 
-        $BdeExitCode = $Process.ExitCode
+        # 9. Verify actual volume status
+        Start-Sleep -Seconds 5
 
-        if ($BdeExitCode -ne 0) {
-            $Details = ""
+        $FinalVolume = Get-BitLockerVolume -MountPoint "C:"
+        $FinalStatus = [string]$FinalVolume.VolumeStatus
 
-            if (Test-Path $StdOut) {
-                $Details += Get-Content $StdOut -Raw
-            }
-
-            if (Test-Path $StdErr) {
-                $Details += Get-Content $StdErr -Raw
-            }
-
-            throw "manage-bde failed. Exit code: $BdeExitCode. Details: $Details"
+        if ($FinalStatus -notin @(
+            "EncryptionInProgress",
+            "FullyEncrypted"
+        )) {
+            throw "Encryption did not start. Exit code: $BdeExitCode. Details: $CommandOutput"
         }
 
-        $Message = "BitLocker enable command completed successfully."
+        $Message = "Encryption started. Exit code: $BdeExitCode"
     }
     elseif ($CurrentStatus -eq "EncryptionInProgress") {
-        $Message = "Encryption is already in progress. No new command executed."
+        $FinalVolume = $Volume
+        $Message = "Encryption already in progress."
     }
     elseif ($CurrentStatus -eq "FullyEncrypted") {
-        $Message = "Drive is already fully encrypted."
+        $FinalVolume = $Volume
+        $Message = "Drive already fully encrypted."
     }
     else {
-        throw "Unexpected BitLocker volume status: $CurrentStatus"
+        throw "Unexpected volume status: $CurrentStatus"
     }
 
-    # Read final status
-    Start-Sleep -Seconds 5
-
-    $FinalVolume = Get-BitLockerVolume -MountPoint "C:"
-
+    # 10. Return status only - never return Recovery Password
     $Result = [PSCustomObject]@{
         Status               = "Success"
         ComputerName         = $env:COMPUTERNAME
@@ -171,7 +166,7 @@ catch {
 }
 '@
 
-    # 3. Execute script inside Azure VM
+    # 11. Execute inside Azure VM
     $RunResult = Invoke-AzVMRunCommand `
         -ResourceGroupName $ResourceGroupName `
         -VMName $VMName `
@@ -179,7 +174,7 @@ catch {
         -ScriptString $GuestScript `
         -ErrorAction Stop
 
-    # 4. Read guest execution result
+    # 12. Validate guest result
     $FoundResult = $false
 
     foreach ($Entry in $RunResult.Value) {
@@ -205,7 +200,7 @@ catch {
     }
 
     if (-not $FoundResult) {
-        throw "No valid result received from VM. Check VM Run Command and VM Agent."
+        throw "No valid guest result received. Check VM Agent and Run Command."
     }
 }
 catch {
