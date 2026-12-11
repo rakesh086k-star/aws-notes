@@ -1,26 +1,2 @@
 
-$RootPath = "C:\Users\vi_shreshtp\AppData\Local"
-
-if (!(Test-Path -LiteralPath $RootPath)) {
-    Write-Host "Path not found. Available user profiles:" -ForegroundColor Red
-    Get-ChildItem "C:\Users" -Directory | Select-Object FullName
-}
-else {
-    Write-Host "Scanning all folders. Please wait..." -ForegroundColor Yellow
-
-    $Results = Get-ChildItem -LiteralPath $RootPath -Directory -Force |
-    ForEach-Object {
-        $Folder = $_
-        $Size = (Get-ChildItem -LiteralPath $Folder.FullName -File -Recurse -Force -ErrorAction SilentlyContinue |
-            Measure-Object -Property Length -Sum).Sum
-
-        [PSCustomObject]@{
-            Folder = $Folder.Name
-            SizeGB = [math]::Round(($Size / 1GB), 2)
-            SizeMB = [math]::Round(($Size / 1MB), 2)
-            Path = $Folder.FullName
-        }
-    }
-
-    $Results | Sort-Object SizeGB -Descending | Format-Table -AutoSize
-}
+Get-ChildItem -LiteralPath "C:\Users\vi_shreshtap1\AppData\Local" -Directory -Force | ForEach-Object { $f=$_; $s=(Get-ChildItem -LiteralPath $f.FullName -File -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; [PSCustomObject]@{Folder=$f.Name; SizeGB=[math]::Round($s/1GB,2); Path=$f.FullName} } | Sort-Object SizeGB -Descending | Format-Table -AutoSize
