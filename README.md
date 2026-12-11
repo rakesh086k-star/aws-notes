@@ -22,124 +22,116 @@ try {
 $ErrorActionPreference = "Stop"
 
 try {
-    $MountPoint = "C:"
-    $RecoveryFolder = "C:\Temp"
-    $RecoveryFile = Join-Path $RecoveryFolder "BitLocker-Recovery-$env:COMPUTERNAME.txt"
+    $Drive = "C:"
+    $Folder = "C:\Temp"
+    $RecoveryFile = Join-Path $Folder "BitLocker-Recovery-$env:COMPUTERNAME.txt"
 
-    Write-Output "Checking TPM..."
-
+    # 1. Validate TPM
     $Tpm = Get-Tpm
 
     if (-not $Tpm.TpmPresent -or -not $Tpm.TpmReady -or -not $Tpm.TpmEnabled) {
-        throw "TPM is not present, ready and enabled. BitLocker operation stopped."
+        throw "TPM is not ready. Encryption stopped."
     }
 
     Write-Output "TPM validation successful."
 
-    $Volume = Get-BitLockerVolume -MountPoint $MountPoint
+    # 2. Check current volume
+    $Volume = Get-BitLockerVolume -MountPoint $Drive
 
-    if ($Volume.VolumeStatus -eq "FullyDecrypted") {
+    if ($Volume.VolumeStatus -eq "FullyEncrypted") {
+        Write-Output "C: is already fully encrypted."
+    }
+    else {
+        # 3. Create a NEW recovery password and capture it
+        Write-Output "Creating a new Recovery Password protector..."
 
-        Write-Output "C: is fully decrypted. Preparing protectors..."
-
-        $Volume = Get-BitLockerVolume -MountPoint $MountPoint
-
-        $RecoveryProtector = $Volume.KeyProtector |
+        $PreviousIds = @(
+            $Volume.KeyProtector |
             Where-Object { $_.KeyProtectorType -eq "RecoveryPassword" } |
+            ForEach-Object { $_.KeyProtectorId }
+        )
+
+        $AddedVolume = Add-BitLockerKeyProtector `
+            -MountPoint $Drive `
+            -RecoveryPasswordProtector `
+            -ErrorAction Stop
+
+        $NewRecovery = $AddedVolume.KeyProtector |
+            Where-Object {
+                $_.KeyProtectorType -eq "RecoveryPassword" -and
+                $_.KeyProtectorId -notin $PreviousIds
+            } |
             Select-Object -First 1
 
-        if (-not $RecoveryProtector) {
-            Add-BitLockerKeyProtector -MountPoint $MountPoint `
-                -RecoveryPasswordProtector | Out-Null
+        if (-not $NewRecovery -or
+            [string]::IsNullOrWhiteSpace($NewRecovery.RecoveryPassword) -or
+            $NewRecovery.RecoveryPassword.Length -ne 48) {
+            throw "New Recovery Password was not returned by Add-BitLockerKeyProtector."
         }
 
-        $Volume = Get-BitLockerVolume -MountPoint $MountPoint
+        $RecoveryPassword = $NewRecovery.RecoveryPassword
+
+        # 4. Ensure TPM protector exists
+        $Volume = Get-BitLockerVolume -MountPoint $Drive
 
         $TpmProtector = $Volume.KeyProtector |
             Where-Object { $_.KeyProtectorType -eq "Tpm" } |
             Select-Object -First 1
 
         if (-not $TpmProtector) {
-            Add-BitLockerKeyProtector -MountPoint $MountPoint `
-                -TpmProtector | Out-Null
+            Add-BitLockerKeyProtector `
+                -MountPoint $Drive `
+                -TpmProtector `
+                -ErrorAction Stop | Out-Null
         }
-    }
 
-    $Volume = Get-BitLockerVolume -MountPoint $MountPoint
+        # 5. Save Recovery Password locally
+        New-Item -Path $Folder -ItemType Directory -Force | Out-Null
 
-    $RecoveryProtector = $Volume.KeyProtector |
-        Where-Object { $_.KeyProtectorType -eq "RecoveryPassword" } |
-        Select-Object -First 1
-
-    $TpmProtector = $Volume.KeyProtector |
-        Where-Object { $_.KeyProtectorType -eq "Tpm" } |
-        Select-Object -First 1
-
-    if (-not $RecoveryProtector) {
-        throw "Recovery Password protector is missing."
-    }
-
-    if (-not $TpmProtector) {
-        throw "TPM protector is missing."
-    }
-
-    $RecoveryPassword = $RecoveryProtector.RecoveryPassword
-
-    if ([string]::IsNullOrWhiteSpace($RecoveryPassword) -or
-        $RecoveryPassword.Length -ne 48) {
-        throw "A valid 48-digit Recovery Password could not be retrieved."
-    }
-
-    New-Item -Path $RecoveryFolder -ItemType Directory -Force |
-        Out-Null
-
-    $RecoveryContent = @"
+        $Content = @"
 Computer Name: $env:COMPUTERNAME
 Drive: C:
 Recovery Password: $RecoveryPassword
-Protector ID: $($RecoveryProtector.KeyProtectorId)
+Protector ID: $($NewRecovery.KeyProtectorId)
 Created: $(Get-Date)
 "@
 
-    Set-Content -Path $RecoveryFile -Value $RecoveryContent -Force
+        Set-Content -Path $RecoveryFile -Value $Content -Force -ErrorAction Stop
 
-    icacls.exe $RecoveryFile /inheritance:r `
-        /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
-
-    if ($LASTEXITCODE -ne 0) {
-        throw "Could not restrict Recovery File permissions."
-    }
-
-    if (-not (Test-Path $RecoveryFile) -or
-        (Get-Item $RecoveryFile).Length -eq 0) {
-        throw "Recovery File creation could not be verified."
-    }
-
-    Write-Output "Recovery File saved and verified in C:\Temp."
-
-    $Volume = Get-BitLockerVolume -MountPoint $MountPoint
-
-    if ($Volume.VolumeStatus -eq "FullyDecrypted") {
-
-        Write-Output "Starting FULL drive encryption..."
-
-        & manage-bde.exe -on C: -em XtsAes256
+        icacls.exe $RecoveryFile /inheritance:r `
+            /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
 
         if ($LASTEXITCODE -ne 0) {
-            throw "manage-bde failed to start encryption. Exit code: $LASTEXITCODE"
+            throw "Could not secure the Recovery File permissions."
+        }
+
+        if (-not (Test-Path $RecoveryFile) -or
+            (Get-Item $RecoveryFile).Length -eq 0) {
+            throw "Recovery File could not be verified."
+        }
+
+        Write-Output "Recovery Password saved and verified in C:\Temp."
+
+        # 6. Start FULL volume encryption
+        $Volume = Get-BitLockerVolume -MountPoint $Drive
+
+        if ($Volume.VolumeStatus -eq "FullyDecrypted") {
+            Write-Output "Starting full C: drive encryption..."
+
+            $BdeOutput = & "$env:SystemRoot\System32\manage-bde.exe" `
+                -on C: -em XtsAes256 2>&1
+
+            if ($LASTEXITCODE -ne 0) {
+                throw "manage-bde failed. Exit code: $LASTEXITCODE. Details: $BdeOutput"
+            }
+        }
+        elseif ($Volume.VolumeStatus -eq "EncryptionInProgress") {
+            Write-Output "Encryption is already in progress."
         }
     }
-    elseif ($Volume.VolumeStatus -eq "EncryptionInProgress") {
-        Write-Output "Encryption is already in progress. No duplicate operation started."
-    }
-    elseif ($Volume.VolumeStatus -eq "FullyEncrypted") {
-        Write-Output "C: is already fully encrypted."
-    }
-    else {
-        throw "Unexpected BitLocker Volume Status: $($Volume.VolumeStatus)"
-    }
 
-    $FinalVolume = Get-BitLockerVolume -MountPoint $MountPoint
+    # 7. Report status without exposing the Recovery Password
+    $FinalVolume = Get-BitLockerVolume -MountPoint $Drive
 
     Write-Output "----- BITLOCKER STATUS -----"
     Write-Output "Computer: $env:COMPUTERNAME"
@@ -148,15 +140,13 @@ Created: $(Get-Date)
     Write-Output "Encryption Method: $($FinalVolume.EncryptionMethod)"
     Write-Output "Protection Status: $($FinalVolume.ProtectionStatus)"
     Write-Output "Recovery File: $RecoveryFile"
-    Write-Output "TPM Protector: Present"
-    Write-Output "Recovery Password Protector: Present"
 
     if ($FinalVolume.VolumeStatus -eq "FullyEncrypted" -and
         $FinalVolume.ProtectionStatus -eq "On") {
-        Write-Output "SUCCESS: C: is FULLY ENCRYPTED and protection is ON."
+        Write-Output "SUCCESS: C: is fully encrypted and protection is ON."
     }
     else {
-        Write-Output "ENCRYPTION STARTED OR IN PROGRESS. Check status again after completion."
+        Write-Output "ENCRYPTION STARTED/IN PROGRESS. Verify again after completion."
     }
 }
 catch {
@@ -178,7 +168,7 @@ catch {
         Write-Output $Item.Message
     }
 
-    Write-Output "Guest Run Command completed."
+    Write-Output "Guest Run Command returned."
 }
 catch {
     Write-Error "RUNBOOK_ERROR: $($_.Exception.Message)"
