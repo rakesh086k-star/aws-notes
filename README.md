@@ -1,1 +1,1 @@
-Get-Tpm | Format-List TpmPresent,TpmReady,TpmEnabled,TpmActivated
+Get-BitLockerVolume -MountPoint C: | Format-List MountPoint,VolumeStatus,ProtectionStatus,EncryptionPercentage,EncryptionMethod
