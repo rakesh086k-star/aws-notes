@@ -1,1 +1,1 @@
-Start-Process "C:\Windows\System32\notepad.exe" -ArgumentList '"C:\Users\Anurag258563\Desktop\test file.txt"'
+& "$env:windir\System32\notepad.exe" "$env:USERPROFILE\Desktop\test.txt"
