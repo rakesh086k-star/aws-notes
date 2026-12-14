@@ -1,1 +1,1 @@
-Get-AppxLog | Format-List Time,Id,Message
+DISM /Online /Cleanup-Image /RestoreHealth
