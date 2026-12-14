@@ -1,13 +1,8 @@
 Get-AppxPackage -AllUsers -Name Microsoft.WindowsNotepad |
-Remove-AppxPackage -AllUsers
-
-Get-AppxPackage -AllUsers -Name Microsoft.WindowsNotepad |
-Remove-AppxPackage -AllUsers
-
-
-winget install --exact --id 9MSMLRH6LZF3 --source msstore --accept-source-agreements --accept-package-agreements
+Format-List Name,Version,PackageFullName,Status,InstallLocation
 
 
 
-Get-AppxPackage -AllUsers Microsoft.WindowsNotepad |
-Select Name,Version,PackageFullName,Status
+Get-AppxProvisionedPackage -Online |
+Where-Object {$_.DisplayName -like "*Notepad*"} |
+Format-List DisplayName,Version,PackageName
