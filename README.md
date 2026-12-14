@@ -1,8 +1,9 @@
-Get-AppxPackage -AllUsers -Name Microsoft.WindowsNotepad |
-Format-List Name,Version,PackageFullName,Status,InstallLocation
+cmd /c assoc .txt
+
+
+cmd /c ftype txtfile
 
 
 
-Get-AppxProvisionedPackage -Online |
-Where-Object {$_.DisplayName -like "*Notepad*"} |
-Format-List DisplayName,Version,PackageName
+Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.txt\UserChoice" -ErrorAction SilentlyContinue | Format-List ProgId,Hash
+
