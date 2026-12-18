@@ -44,3 +44,11 @@ Perf
 | order by Computer asc
 
 
+Perf
+| where TimeGenerated > ago(24h)
+| where ObjectName contains "Processor"
+    or CounterName contains "Processor"
+| summarize Records=count()
+    by ObjectName, CounterName, InstanceName
+| order by ObjectName asc
+
