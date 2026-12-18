@@ -28,3 +28,4 @@ Perf
     TotalRecords = count()
     by ObjectName, CounterName
 | order by ObjectName asc
+
