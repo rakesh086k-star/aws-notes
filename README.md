@@ -1,52 +1,33 @@
-let UserID = "Kavita79781@exlservice.com";
-let Lookback = 24h;
-
+let UserID = "Kavita79781";
 let Sessions = materialize(
     WVDConnections
-    | where TimeGenerated > ago(Lookback)
-    | where UserName =~ UserID
+    | where TimeGenerated > ago(24h)
+    | where UserName contains UserID
     | summarize arg_max(TimeGenerated, *) by CorrelationId
     | extend HostKey = tolower(tostring(split(SessionHostName, ".")[0]))
-    | project UserName, SessionHostName, HostKey,
-              CorrelationId, State, TimeGenerated
+    | project TimeGenerated, UserName, SessionHostName,
+              HostKey, CorrelationId, State
 );
-
-let Performance =
+let CPU = 
     Perf
-    | where TimeGenerated > ago(Lookback)
-    | where CounterName in ("% Processor Time", "% Used Memory")
+    | where TimeGenerated > ago(24h)
+    | where ObjectName == "Processor"
+    | where CounterName == "% Processor Time"
+    | where InstanceName == "_Total"
     | extend HostKey = tolower(tostring(split(Computer, ".")[0]))
-    | summarize
-        CPU_Avg = round(avgif(CounterValue,
-            CounterName == "% Processor Time"
-            and InstanceName == "_Total"), 2),
-        Memory_Avg = round(avgif(CounterValue,
-            CounterName == "% Used Memory"), 2)
+    | summarize CPU_Avg = round(avg(CounterValue),2),
+                CPU_Max = round(max(CounterValue),2)
       by HostKey;
-
-let Network =
-    WVDConnectionNetworkData
-    | where TimeGenerated > ago(Lookback)
-    | summarize
-        RTT_ms = round(avg(EstRoundTripTimeInMs), 2),
-        Bandwidth_KBps = round(avg(EstAvailableBandwidthKBps), 2)
-      by CorrelationId;
-
-let Errors =
-    WVDErrors
-    | where TimeGenerated > ago(Lookback)
-    | summarize
-        ErrorCount = count(),
-        ErrorDetails = make_set(CodeSymbolic, 5)
-      by CorrelationId;
-
+let Memory =
+    Perf
+    | where TimeGenerated > ago(24h)
+    | where CounterName == "% Used Memory"
+    | extend HostKey = tolower(tostring(split(Computer, ".")[0]))
+    | summarize Memory_Avg = round(avg(CounterValue),2)
+      by HostKey;
 Sessions
-| join kind=leftouter Performance on HostKey
-| join kind=leftouter Network on CorrelationId
-| join kind=leftouter Errors on CorrelationId
-| extend ErrorCount = coalesce(ErrorCount, 0)
+| join kind=leftouter CPU on HostKey
+| join kind=leftouter Memory on HostKey
 | project TimeGenerated, UserName, SessionHostName,
-          State, CPU_Avg, Memory_Avg,
-          RTT_ms, Bandwidth_KBps,
-          ErrorCount, ErrorDetails
+          State, CPU_Avg, CPU_Max, Memory_Avg
 | order by TimeGenerated desc
