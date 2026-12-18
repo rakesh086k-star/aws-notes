@@ -29,3 +29,18 @@ Perf
     by ObjectName, CounterName
 | order by ObjectName asc
 
+
+
+
+Perf
+| where TimeGenerated > ago(24h)
+| where ObjectName in ("Processor", "Memory")
+| where CounterName contains "Processor Time"
+    or CounterName in ("% Committed Bytes In Use", "Available MBytes")
+| summarize
+    AverageValue = round(avg(CounterValue), 2),
+    MaximumValue = round(max(CounterValue), 2)
+    by Computer, ObjectName, CounterName, InstanceName
+| order by Computer asc
+
+
