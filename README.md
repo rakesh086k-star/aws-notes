@@ -16,3 +16,15 @@ WVDConnectionNetworkData
           EstAvailableBandwidthKBps,
           CorrelationId
 | order by TimeGenerated desc
+
+
+
+
+
+
+Perf
+| where TimeGenerated > ago(24h)
+| summarize
+    TotalRecords = count()
+    by ObjectName, CounterName
+| order by ObjectName asc
