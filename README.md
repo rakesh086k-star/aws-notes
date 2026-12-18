@@ -1,10 +1,18 @@
-WVDConnections
+let UserID = "Mukesh222541@exlservice.com";
+let Connections =
+    WVDConnections
+    | where TimeGenerated > ago(24h)
+    | where UserName =~ UserID
+    | summarize arg_max(TimeGenerated, *) by CorrelationId
+    | project UserName, SessionHostName, CorrelationId;
+
+WVDConnectionNetworkData
 | where TimeGenerated > ago(24h)
-| summarize arg_max(TimeGenerated, *) by CorrelationId
+| join kind=inner Connections on CorrelationId
 | project TimeGenerated,
           UserName,
           SessionHostName,
-          State,
+          EstRoundTripTimeInMs,
+          EstAvailableBandwidthKBps,
           CorrelationId
 | order by TimeGenerated desc
-| take 20
