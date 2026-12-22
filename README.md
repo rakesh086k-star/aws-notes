@@ -3,3 +3,15 @@ Select-Object Name, Domain, PartOfDomain
 
 
 Test-ComputerSecureChannel -Verbose
+
+
+nltest /dsgetdc:corp.exlservice.com
+
+
+nltest /sc_verify:corp.exlservice.com
+
+
+
+$cred = Get-Credential
+
+Test-ComputerSecureChannel -Repair -Credential $cred -Verbose
