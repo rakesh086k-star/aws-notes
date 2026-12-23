@@ -1,2 +1,1 @@
-Get-AppxPackage -AllUsers Microsoft.WindowsNotepad |
-Select-Object PackageFullName, PackageUserInformation
+Remove-AppxPackage -Package "Microsoft.WindowsNotepad_11.2606.15.0_x64__8wekyb3d8bbwe" -User "S-1-5-21-3936953803-2831090258-1269385966-291904"
