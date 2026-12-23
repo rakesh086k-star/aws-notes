@@ -1,1 +1,1 @@
-$unjoinCred = New-Object System.Management.Automation.PSCredential($unjoinUser,$unjoinPass)
+$unjoinUser = 'CORP\ky_rakeshk1'
