@@ -1,1 +1,4 @@
-Remove-AppxPackage -Package "Microsoft.WindowsNotepad_11.2606.15.0_x64__8wekyb3d8bbwe" -User "S-1-5-21-3936953803-2831090258-1269385966-291904"
+$pkg = Get-AppxPackage -AllUsers -Name Microsoft.WindowsNotepad |
+Where-Object { $_.Version -eq "11.2606.15.0" }
+
+Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers
