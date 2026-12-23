@@ -1,1 +1,1 @@
-$unjoinUser = Read-Host "Enter Domain Admin username"
+$unjoinPass = Read-Host "Enter Domain Password" -AsSecureString
