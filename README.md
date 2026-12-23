@@ -1,1 +1,1 @@
-$unjoinPass = Read-Host "Enter Domain Password" -AsSecureString
+$unjoinCred = New-Object System.Management.Automation.PSCredential($unjoinUser,$unjoinPass)
