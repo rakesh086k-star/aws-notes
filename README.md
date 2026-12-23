@@ -1,1 +1,1 @@
-$unjoinCred = New-Object System.Management.Automation.PSCredential($unjoinUser,$unjoinPass)
+Remove-Computer -UnjoinDomainCredential $unjoinCred -WorkgroupName "WORKGROUP" -PassThru -Verbose -Force -Restart
