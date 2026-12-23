@@ -1,1 +1,1 @@
-$unjoinUser = 'CORP\ky_rakeshk1'
+$unjoinPass = Read-Host "Enter Domain Password" -AsSecureString
