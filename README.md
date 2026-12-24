@@ -22,6 +22,7 @@ try {
                    -ErrorAction Stop
 
     Write-Output "Target VM verified: $($vm.Name)"
+    Write-Output "Executing BitLocker script inside VM..."
 
     $guestScript = @'
 $ErrorActionPreference = "Stop"
@@ -32,7 +33,6 @@ try {
     $mountPoint = "C:"
     $tempFolder = "C:\Temp"
     $keyFile = Join-Path $tempFolder ("BitLocker-Recovery-" + $env:COMPUTERNAME + ".json")
-    $manageBde = Join-Path $env:SystemRoot "System32\manage-bde.exe"
 
     # 1. Validate TPM
     $tpm = Get-Tpm -ErrorAction Stop
@@ -41,256 +41,132 @@ try {
         throw "TPM is not present or ready."
     }
 
-    # 2. Prepare recovery key folder
-    if (-not (Test-Path $tempFolder)) {
-        New-Item -Path $tempFolder -ItemType Directory -Force | Out-Null
-    }
+    Write-Output "TPM validation successful."
 
-    # 3. Get BitLocker status and existing protectors
+    # 2. Get current BitLocker status
     $volume = Get-BitLockerVolume -MountPoint $mountPoint -ErrorAction Stop
 
+    # 3. Verify Recovery Password protector
     $recoveryProtectors = @(
         $volume.KeyProtector | Where-Object {
             $_.KeyProtectorType -eq "RecoveryPassword"
         }
     )
 
-    $recoveryPassword = $null
-    $recoveryProtectorId = $null
-    $keyFileValid = $false
-
-    # 4. Reuse existing verified key file, if available
-    if (Test-Path $keyFile) {
-        try {
-            $saved = Get-Content -Path $keyFile -Raw |
-                     ConvertFrom-Json -ErrorAction Stop
-
-            $savedPassword = ([string]$saved.RecoveryPassword) -replace '\D', ''
-            $savedId = ([string]$saved.RecoveryProtectorId).Trim("{}")
-
-            $matching = @(
-                $recoveryProtectors | Where-Object {
-                    ([string]$_.KeyProtectorId).Trim("{}") -eq $savedId
-                }
-            )
-
-            if ($savedPassword -match '^\d{48}$' -and $matching.Count -gt 0) {
-                $recoveryPassword = $savedPassword
-                $recoveryProtectorId = $savedId
-                $keyFileValid = $true
-            }
-        }
-        catch {
-            $keyFileValid = $false
-        }
+    if ($recoveryProtectors.Count -eq 0) {
+        throw "Recovery Password protector is missing. Encryption stopped."
     }
 
-    # 5. If no verified file, handle existing or create new Recovery Password
-    if (-not $keyFileValid) {
-
-        if ($recoveryProtectors.Count -eq 0) {
-
-            Write-Output "Creating Recovery Password protector..."
-
-            $addedVolume = Add-BitLockerKeyProtector `
-                -MountPoint $mountPoint `
-                -RecoveryPasswordProtector `
-                -WarningAction SilentlyContinue `
-                -ErrorAction Stop 3>$null
-
-            $newProtector = @(
-                $addedVolume.KeyProtector | Where-Object {
-                    $_.KeyProtectorType -eq "RecoveryPassword"
-                }
-            ) | Select-Object -Last 1
-
-            if (-not $newProtector) {
-                throw "New Recovery Password protector was not returned."
-            }
-
-            $recoveryPassword = ([string]$newProtector.RecoveryPassword) -replace '\D', ''
-            $recoveryProtectorId = ([string]$newProtector.KeyProtectorId).Trim("{}")
-
-        }
-        else {
-
-            Write-Output "Existing Recovery Password protector found."
-
-            # Do not add a duplicate Recovery Password protector.
-            if ($recoveryProtectors.Count -ne 1) {
-                throw "Multiple Recovery Password protectors exist and no verified key file is available. Manual key verification is required."
-            }
-
-            $existingProtector = $recoveryProtectors[0]
-
-            $recoveryPassword = ([string]$existingProtector.RecoveryPassword) -replace '\D', ''
-            $recoveryProtectorId = ([string]$existingProtector.KeyProtectorId).Trim("{}")
-
-            # If the cmdlet does not return the password, try manage-bde.
-            if ($recoveryPassword -notmatch '^\d{48}$') {
-
-                $bdeText = (& $manageBde -protectors -get $mountPoint 2>&1 | Out-String)
-
-                $matches = [regex]::Matches(
-                    $bdeText,
-                    '(?<!\d)(?:\d{6}-){7}\d{6}(?!\d)'
-                )
-
-                if ($matches.Count -eq 1) {
-                    $recoveryPassword = $matches[0].Value -replace '\D', ''
-                }
-            }
-
-            if ($recoveryPassword -notmatch '^\d{48}$') {
-                throw "Existing Recovery Password could not be retrieved. No duplicate protector was added."
-            }
-        }
-
-        if ($recoveryPassword -notmatch '^\d{48}$') {
-            throw "Recovery Password is not a valid 48-digit value."
-        }
-
-        if (-not $recoveryProtectorId) {
-            throw "Recovery Protector ID is missing."
-        }
-
-        # 6. Save recovery information without displaying the password
-        $keyData = [PSCustomObject]@{
-            ComputerName        = $env:COMPUTERNAME
-            Drive               = $mountPoint
-            RecoveryPassword    = $recoveryPassword
-            RecoveryProtectorId = $recoveryProtectorId
-            CreatedUTC          = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-        }
-
-        $keyData | ConvertTo-Json |
-            Set-Content -Path $keyFile -Encoding UTF8 -Force -ErrorAction Stop
-
-        # Restrict file access
-        & icacls.exe $keyFile /inheritance:r `
-            /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
-
-        if ($LASTEXITCODE -ne 0) {
-            throw "Could not apply recovery file permissions."
-        }
-
-        # Verify file content
-        $verify = Get-Content -Path $keyFile -Raw |
-                  ConvertFrom-Json -ErrorAction Stop
-
-        $verifyPassword = ([string]$verify.RecoveryPassword) -replace '\D', ''
-        $verifyId = ([string]$verify.RecoveryProtectorId).Trim("{}")
-
-        if (
-            $verifyPassword -ne $recoveryPassword -or
-            $verifyId -ne $recoveryProtectorId
-        ) {
-            throw "Recovery key file verification failed."
-        }
-
-        Write-Output "Recovery key file saved and verified."
-    }
-    else {
-        Write-Output "Existing recovery key file verified."
+    if ($recoveryProtectors.Count -ne 1) {
+        throw "Multiple Recovery Password protectors found. Manual verification required."
     }
 
-    # 7. Refresh protector information
-    $volume = Get-BitLockerVolume -MountPoint $mountPoint -ErrorAction Stop
-
-    $recoveryExists = @(
-        $volume.KeyProtector | Where-Object {
-            $_.KeyProtectorType -eq "RecoveryPassword" -and
-            ([string]$_.KeyProtectorId).Trim("{}") -eq $recoveryProtectorId
-        }
-    ).Count -gt 0
-
-    if (-not $recoveryExists) {
-        throw "Recovery Password protector is missing."
+    # 4. Verify existing recovery key file
+    if (-not (Test-Path $keyFile)) {
+        throw "Recovery key file is missing. Encryption stopped."
     }
 
-    # 8. Add TPM protector ONLY if it does not already exist
-    $tpmProtector = @(
-        $volume.KeyProtector | Where-Object {
-            $_.KeyProtectorType -eq "Tpm"
-        }
-    ) | Select-Object -First 1
+    $savedData = Get-Content -Path $keyFile -Raw |
+                 ConvertFrom-Json -ErrorAction Stop
 
-    if (-not $tpmProtector) {
-        Write-Output "Adding TPM protector..."
+    $savedPassword = ([string]$savedData.RecoveryPassword) -replace '\D', ''
+    $savedProtectorId = ([string]$savedData.RecoveryProtectorId).Trim("{}")
 
-        Add-BitLockerKeyProtector `
-            -MountPoint $mountPoint `
-            -TpmProtector `
-            -ErrorAction Stop | Out-Null
-    }
-    else {
-        Write-Output "Existing TPM protector found. Skipping duplicate addition."
+    if ($savedPassword -notmatch '^\d{48}$') {
+        throw "Saved Recovery Password is invalid."
     }
 
-    # 9. Verify both protectors
-    $volume = Get-BitLockerVolume -MountPoint $mountPoint -ErrorAction Stop
-
-    $tpmProtector = @(
-        $volume.KeyProtector | Where-Object {
-            $_.KeyProtectorType -eq "Tpm"
+    $matchingProtector = @(
+        $recoveryProtectors | Where-Object {
+            ([string]$_.KeyProtectorId).Trim("{}") -eq $savedProtectorId
         }
     )
 
-    $recoveryProtector = @(
-        $volume.KeyProtector | Where-Object {
-            $_.KeyProtectorType -eq "RecoveryPassword" -and
-            ([string]$_.KeyProtectorId).Trim("{}") -eq $recoveryProtectorId
-        }
-    )
-
-    if ($tpmProtector.Count -eq 0 -or $recoveryProtector.Count -eq 0) {
-        throw "TPM or Recovery Password protector verification failed."
+    if ($matchingProtector.Count -eq 0) {
+        throw "Saved Recovery Password does not match the existing protector."
     }
 
-    Write-Output "TPM protector verified."
+    Write-Output "Existing recovery key file verified."
     Write-Output "Recovery Password protector verified."
 
-    # 10. Start full drive encryption
-    $volume = Get-BitLockerVolume -MountPoint $mountPoint -ErrorAction Stop
+    # 5. Check TPM protector
+    $tpmProtectors = @(
+        $volume.KeyProtector | Where-Object {
+            $_.KeyProtectorType -eq "Tpm"
+        }
+    )
 
-    if ([string]$volume.VolumeStatus -eq "FullyDecrypted") {
+    if ($tpmProtectors.Count -gt 1) {
+        throw "Multiple TPM protectors found. Manual verification required."
+    }
 
-        Write-Output "Starting FULL C: drive encryption with XTS-AES 256..."
+    Write-Output "TPM protector check completed."
 
-        # No -usedspaceonly parameter.
-        # No protector parameter: existing protectors are retained.
-        $bdeOutput = & $manageBde -on $mountPoint -em xts_aes256 -skiphardwaretest 2>&1
-        $exitCode = $LASTEXITCODE
+    # 6. Start full-drive encryption
+    switch ([string]$volume.VolumeStatus) {
 
-        if ($exitCode -ne 0) {
-            throw "Full drive encryption command failed. Exit code: $exitCode."
+        "FullyDecrypted" {
+
+            Write-Output "Preparing full C: drive encryption..."
+
+            # Keep the Recovery Password protector.
+            # Replace existing TPM protector only after verifying recovery key.
+            foreach ($protector in $tpmProtectors) {
+                Remove-BitLockerKeyProtector `
+                    -MountPoint $mountPoint `
+                    -KeyProtectorId $protector.KeyProtectorId `
+                    -ErrorAction Stop | Out-Null
+            }
+
+            # Full-volume encryption:
+            # UsedSpaceOnly is intentionally omitted.
+            Enable-BitLocker `
+                -MountPoint $mountPoint `
+                -EncryptionMethod XtsAes256 `
+                -TpmProtector `
+                -SkipHardwareTest `
+                -ErrorAction Stop | Out-Null
+
+            Write-Output "Full C: drive encryption command submitted."
         }
 
-        $resultMessage = "Full drive encryption command submitted."
+        "EncryptionInProgress" {
+            Write-Output "Encryption is already in progress. No new encryption started."
+        }
 
-    }
-    elseif ([string]$volume.VolumeStatus -eq "EncryptionPaused") {
+        "EncryptionPaused" {
+            Resume-BitLocker -MountPoint $mountPoint -ErrorAction Stop | Out-Null
+            Write-Output "Existing encryption resumed."
+        }
 
-        Resume-BitLocker -MountPoint $mountPoint -ErrorAction Stop | Out-Null
-        $resultMessage = "Existing encryption resumed."
+        "FullyEncrypted" {
+            Write-Output "C: drive is already fully encrypted."
+        }
 
-    }
-    elseif ([string]$volume.VolumeStatus -eq "EncryptionInProgress") {
-
-        $resultMessage = "Encryption is already in progress. No new encryption started."
-
-    }
-    elseif ([string]$volume.VolumeStatus -eq "FullyEncrypted") {
-
-        $resultMessage = "Drive is already fully encrypted. No new encryption started."
-
-    }
-    else {
-        throw "Unexpected BitLocker volume status: $($volume.VolumeStatus)"
+        default {
+            throw "Unexpected BitLocker volume status: $($volume.VolumeStatus)"
+        }
     }
 
-    # 11. Final status
+    # 7. Verify final status
     $finalVolume = Get-BitLockerVolume -MountPoint $mountPoint -ErrorAction Stop
+
+    $finalTpm = @(
+        $finalVolume.KeyProtector | Where-Object {
+            $_.KeyProtectorType -eq "Tpm"
+        }
+    )
+
+    $finalRecovery = @(
+        $finalVolume.KeyProtector | Where-Object {
+            $_.KeyProtectorType -eq "RecoveryPassword" -and
+            ([string]$_.KeyProtectorId).Trim("{}") -eq $savedProtectorId
+        }
+    )
+
+    if ($finalTpm.Count -eq 0 -or $finalRecovery.Count -eq 0) {
+        throw "Final TPM or Recovery Password protector verification failed."
+    }
 
     [PSCustomObject]@{
         Status               = "Success"
@@ -299,10 +175,11 @@ try {
         ProtectionStatus     = [string]$finalVolume.ProtectionStatus
         EncryptionMethod     = [string]$finalVolume.EncryptionMethod
         EncryptionPercentage = $finalVolume.EncryptionPercentage
-        RecoveryFile         = $keyFile
-        Message              = $resultMessage
+        TPMProtector          = "Verified"
+        RecoveryProtector     = "Verified"
+        RecoveryFile          = $keyFile
+        Message               = "Full-volume encryption request processed."
     } | ConvertTo-Json -Compress
-
 }
 catch {
     [PSCustomObject]@{
@@ -314,8 +191,6 @@ catch {
     exit 1
 }
 '@
-
-    Write-Output "Executing BitLocker script inside VM..."
 
     $result = Invoke-AzVMRunCommand `
         -ResourceGroupName $ResourceGroupName `
@@ -329,12 +204,12 @@ catch {
             Write-Output $entry.Message
 
             if ($entry.Message -match '"Status"\s*:\s*"Failed"') {
-                throw "Guest VM reported a BitLocker failure. Check the guest error above."
+                throw "Guest VM reported a BitLocker failure."
             }
         }
     }
 
-    Write-Output "RunCommand execution completed."
+    Write-Output "Runbook execution completed."
 }
 catch {
     Write-Error ("RUNBOOK FAILED: " + $_.Exception.Message)
