@@ -10,11 +10,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 Write-Output "Connecting to Azure Managed Identity..."
-
 Connect-AzAccount -Identity | Out-Null
-
 Write-Output "Azure authentication successful."
-Write-Output "Starting READ-ONLY validation on $VMName..."
 
 $GuestScript = @'
 $ErrorActionPreference = "Stop"
@@ -23,37 +20,23 @@ try {
     Import-Module BitLocker -ErrorAction Stop
 
     $Drive = "C:"
-    $KeyFile = Join-Path "C:\Temp" (
-        "BitLocker-Recovery-" + $env:COMPUTERNAME + ".txt"
-    )
+    $PolicyPath = "HKLM:\SOFTWARE\Policies\Microsoft\FVE"
+    $KeyFile = "C:\Temp\BitLocker-Recovery-$env:COMPUTERNAME.txt"
 
-    Write-Output "===================================="
-    Write-Output "1. TPM VALIDATION"
-    Write-Output "===================================="
+    Write-Output "===== STEP 1: CHECK TPM ====="
 
     $Tpm = Get-Tpm
 
-    Write-Output "TPM Present   : $($Tpm.TpmPresent)"
-    Write-Output "TPM Ready     : $($Tpm.TpmReady)"
-    Write-Output "TPM Enabled   : $($Tpm.TpmEnabled)"
-    Write-Output "TPM Activated : $($Tpm.TpmActivated)"
+    if (-not ($Tpm.TpmPresent -and $Tpm.TpmReady -and
+              $Tpm.TpmEnabled -and $Tpm.TpmActivated)) {
+        throw "TPM is not ready. Encryption stopped."
+    }
 
-    Write-Output "===================================="
-    Write-Output "2. BITLOCKER VOLUME STATUS"
-    Write-Output "===================================="
+    Write-Output "TPM validation successful."
+
+    Write-Output "===== STEP 2: CHECK EXISTING PROTECTORS ====="
 
     $Volume = Get-BitLockerVolume -MountPoint $Drive
-
-    Write-Output "Volume Status         : $($Volume.VolumeStatus)"
-    Write-Output "Encryption Method     : $($Volume.EncryptionMethod)"
-    Write-Output "Encryption Percentage : $($Volume.EncryptionPercentage)"
-    Write-Output "Protection Status     : $($Volume.ProtectionStatus)"
-    Write-Output "Lock Status           : $($Volume.LockStatus)"
-
-    Write-Output "===================================="
-    Write-Output "3. KEY PROTECTOR VALIDATION"
-    Write-Output "===================================="
-
     $Protectors = @($Volume.KeyProtector)
 
     $Recovery = @($Protectors | Where-Object {
@@ -64,114 +47,127 @@ try {
         $_.KeyProtectorType -eq "Tpm"
     })
 
-    Write-Output "Recovery Password Protector Count: $($Recovery.Count)"
-    Write-Output "TPM Protector Count              : $($TpmProtector.Count)"
-
-    foreach ($Protector in $Protectors) {
-        Write-Output "Protector Type: $($Protector.KeyProtectorType)"
-        Write-Output "Protector ID  : $($Protector.KeyProtectorId)"
+    if ($Recovery.Count -lt 1) {
+        throw "Recovery Password protector missing. No protector will be deleted."
     }
 
-    Write-Output "===================================="
-    Write-Output "4. BITLOCKER POLICY VALIDATION"
-    Write-Output "===================================="
-
-    $PolicyPath = "HKLM:\SOFTWARE\Policies\Microsoft\FVE"
-
-    if (Test-Path $PolicyPath) {
-        $Policy = Get-ItemProperty -Path $PolicyPath
-
-        Write-Output "EncryptionMethod: $($Policy.EncryptionMethod)"
-
-        if ($null -eq $Policy.EncryptionMethodWithXtsOs) {
-            Write-Output "EncryptionMethodWithXtsOs: NOT CONFIGURED"
-        }
-        else {
-            Write-Output "EncryptionMethodWithXtsOs: $($Policy.EncryptionMethodWithXtsOs)"
-        }
-    }
-    else {
-        Write-Output "BitLocker FVE policy registry key not found."
+    if ($TpmProtector.Count -lt 1) {
+        throw "TPM protector missing. No protector will be deleted."
     }
 
-    Write-Output "===================================="
-    Write-Output "5. WMI ENCRYPTION METHOD"
-    Write-Output "===================================="
+    Write-Output "Recovery Password protectors found: $($Recovery.Count)"
+    Write-Output "TPM protectors found: $($TpmProtector.Count)"
 
-    $WmiVolume = Get-CimInstance `
-        -Namespace "root\CIMV2\Security\MicrosoftVolumeEncryption" `
-        -ClassName Win32_EncryptableVolume `
-        -Filter "DriveLetter='C:'" `
-        -ErrorAction Stop
+    if (-not (Test-Path $KeyFile)) {
+        throw "Existing recovery key file is missing. Encryption stopped."
+    }
 
-    if ($WmiVolume) {
-        $WmiResult = Invoke-CimMethod `
-            -InputObject $WmiVolume `
-            -MethodName GetEncryptionMethod `
+    Write-Output "Existing recovery key file found. It will not be overwritten."
+
+    Write-Output "===== STEP 3: SET XTS-AES 256 POLICY ====="
+
+    if (-not (Test-Path $PolicyPath)) {
+        New-Item -Path $PolicyPath -Force | Out-Null
+    }
+
+    # Match the successful test VM:
+    # EncryptionMethod = 1
+    # EncryptionMethodWithXtsOs = 7
+
+    New-ItemProperty `
+        -Path $PolicyPath `
+        -Name "EncryptionMethod" `
+        -PropertyType DWord `
+        -Value 1 `
+        -Force | Out-Null
+
+    New-ItemProperty `
+        -Path $PolicyPath `
+        -Name "EncryptionMethodWithXtsOs" `
+        -PropertyType DWord `
+        -Value 7 `
+        -Force | Out-Null
+
+    $Policy = Get-ItemProperty -Path $PolicyPath
+
+    Write-Output "EncryptionMethod: $($Policy.EncryptionMethod)"
+    Write-Output "EncryptionMethodWithXtsOs: $($Policy.EncryptionMethodWithXtsOs)"
+
+    if ([int]$Policy.EncryptionMethod -ne 1 -or
+        [int]$Policy.EncryptionMethodWithXtsOs -ne 7) {
+        throw "XTS-AES 256 policy verification failed."
+    }
+
+    Write-Output "Policy verification successful."
+
+    Write-Output "===== STEP 4: CHECK ENCRYPTION STATUS ====="
+
+    $Volume = Get-BitLockerVolume -MountPoint $Drive
+
+    if ($Volume.VolumeStatus -eq "FullyEncrypted") {
+        Write-Output "Drive is already fully encrypted."
+    }
+    elseif ($Volume.VolumeStatus -eq "EncryptionInProgress") {
+        Write-Output "Encryption is already in progress."
+    }
+    elseif ($Volume.VolumeStatus -eq "FullyDecrypted") {
+
+        Write-Output "Starting full-volume XTS-AES 256 encryption..."
+
+        $WmiVolume = Get-CimInstance `
+            -Namespace "root\CIMV2\Security\MicrosoftVolumeEncryption" `
+            -ClassName Win32_EncryptableVolume `
+            -Filter "DriveLetter='C:'" `
             -ErrorAction Stop
 
-        Write-Output "WMI Encryption Method: $($WmiResult.EncryptionMethod)"
-        Write-Output "WMI Return Value     : $($WmiResult.ReturnValue)"
+        if (-not $WmiVolume) {
+            throw "BitLocker WMI volume instance not found."
+        }
+
+        $EncryptResult = Invoke-CimMethod `
+            -InputObject $WmiVolume `
+            -MethodName Encrypt `
+            -Arguments @{
+                EncryptionMethod = [uint32]7
+                EncryptionFlags  = [uint32]0
+            } `
+            -ErrorAction Stop
+
+        if ([uint32]$EncryptResult.ReturnValue -ne 0) {
+            $Code = [uint32]$EncryptResult.ReturnValue
+            $HexCode = "0x{0:X8}" -f $Code
+            throw "Encryption request rejected. ReturnValue=$Code ($HexCode)"
+        }
+
+        Write-Output "Encryption request accepted successfully."
     }
     else {
-        Write-Output "WMI volume instance not found."
+        throw "Unexpected BitLocker state: $($Volume.VolumeStatus)"
     }
 
-    Write-Output "===================================="
-    Write-Output "6. RECOVERY FILE VALIDATION"
-    Write-Output "===================================="
+    Write-Output "===== STEP 5: FINAL STATUS ====="
 
-    if (Test-Path $KeyFile) {
-        Write-Output "Recovery File: PRESENT"
-        Write-Output "File Path: $KeyFile"
-    }
-    else {
-        Write-Output "Recovery File: NOT FOUND"
-    }
+    Start-Sleep -Seconds 5
 
-    Write-Output "===================================="
-    Write-Output "7. VALIDATION SUMMARY"
-    Write-Output "===================================="
+    $Final = Get-BitLockerVolume -MountPoint $Drive
 
-    $PolicyValid = (
-        $null -ne $Policy -and
-        $null -ne $Policy.EncryptionMethodWithXtsOs -and
-        [int]$Policy.EncryptionMethodWithXtsOs -eq 7
-    )
+    Write-Output "Volume Status: $($Final.VolumeStatus)"
+    Write-Output "Encryption Method: $($Final.EncryptionMethod)"
+    Write-Output "Encryption Percentage: $($Final.EncryptionPercentage)"
+    Write-Output "Protection Status: $($Final.ProtectionStatus)"
 
-    $TpmValid = (
-        $Tpm.TpmPresent -and
-        $Tpm.TpmReady -and
-        $Tpm.TpmEnabled -and
-        $Tpm.TpmActivated
-    )
+    Write-Output "Recovery file: $KeyFile"
 
-    $ProtectorsValid = (
-        $Recovery.Count -ge 1 -and
-        $TpmProtector.Count -ge 1
-    )
-
-    Write-Output "TPM Ready             : $TpmValid"
-    Write-Output "XTS-AES 256 Policy    : $PolicyValid"
-    Write-Output "Required Protectors   : $ProtectorsValid"
-    Write-Output "Recovery File Present : $(Test-Path $KeyFile)"
-
-    if ($PolicyValid -and $TpmValid -and $ProtectorsValid) {
-        Write-Output "VALIDATION_RESULT=READY"
-    }
-    else {
-        Write-Output "VALIDATION_RESULT=CHECK_REQUIRED"
-    }
-
-    Write-Output "READ-ONLY VALIDATION COMPLETED."
+    Write-Output "BITLOCKER_RESULT=SUCCESS"
 }
 catch {
-    Write-Output "VALIDATION_RESULT=FAILED"
+    Write-Output "BITLOCKER_RESULT=FAILED"
     Write-Output ("ERROR: " + $_.Exception.Message)
-    Write-Output ("ERROR TYPE: " + $_.Exception.GetType().FullName)
     exit 1
 }
 '@
+
+Write-Output "Starting corrective BitLocker operation on $VMName..."
 
 $Result = Invoke-AzVMRunCommand `
     -ResourceGroupName $ResourceGroupName `
@@ -180,9 +176,7 @@ $Result = Invoke-AzVMRunCommand `
     -ScriptString $GuestScript `
     -ErrorAction Stop
 
-$Messages = @($Result.Value | ForEach-Object {
-    $_.Message
-})
+$Messages = @($Result.Value | ForEach-Object { $_.Message })
 
 foreach ($Message in $Messages) {
     if ($Message) {
@@ -190,13 +184,12 @@ foreach ($Message in $Messages) {
     }
 }
 
-if ($Messages -match "VALIDATION_RESULT=FAILED") {
-    throw "Validation script failed. Check output."
+if ($Messages -match "BITLOCKER_RESULT=FAILED") {
+    throw "Corrective operation failed. Check guest output."
 }
 
-if ($Messages -match "VALIDATION_RESULT=READY") {
-    Write-Output "VM validation completed. Required checks are ready."
+if (-not ($Messages -match "BITLOCKER_RESULT=SUCCESS")) {
+    throw "No success confirmation received from the VM."
 }
-else {
-    Write-Output "VM validation completed. Some settings need review."
-}
+
+Write-Output "Corrective Runbook completed."
