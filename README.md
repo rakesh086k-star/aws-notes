@@ -1,26 +1,28 @@
 $KeyFile = "C:\Temp\BitLocker-Recovery-$env:COMPUTERNAME.txt"
 
 if (!(Test-Path $KeyFile)) {
-    Write-Output "FAIL: Recovery file not found"
+    Write-Output "FAIL: Recovery file missing"
+    return
 }
-else {
-    $Content = Get-Content $KeyFile
-    $RecoveryFound = $false
-    $ProtectorFound = $false
 
-    foreach ($Line in $Content) {
-        $CleanLine = $Line.Trim()
+$FileText = Get-Content -Raw -Path $KeyFile
+$FileDigits = ($FileText -replace '[^0-9]', '')
 
-        if ($CleanLine -match '^RecoveryKey\s*:') {
-            $RecoveryFound = $true
-        }
+$BdeOutput = (& "$env:windir\System32\manage-bde.exe" -protectors -get C: 2>&1 | Out-String)
+$BdeDigits = ($BdeOutput -replace '[^0-9]', '')
 
-        if ($CleanLine -match '^KeyProtectorId\s*:') {
-            $ProtectorFound = $true
+$FileKey = [regex]::Matches($FileText, '(?<!\d)(?:\d{6}-){7}\d{6}(?!\d)')
+$BdeKey = [regex]::Matches($BdeOutput, '(?<!\d)(?:\d{6}-){7}\d{6}(?!\d)')
+
+$Match = $false
+
+foreach ($F in $FileKey) {
+    foreach ($B in $BdeKey) {
+        if (($F.Value -replace '-', '') -eq ($B.Value -replace '-', '')) {
+            $Match = $true
         }
     }
-
-    Write-Output "Recovery file: Present"
-    Write-Output "Recovery key entry: $RecoveryFound"
-    Write-Output "Protector ID entry: $ProtectorFound"
 }
+
+Write-Output "Recovery file exists: YES"
+Write-Output "Recovery key matches active BitLocker protector: $Match"
