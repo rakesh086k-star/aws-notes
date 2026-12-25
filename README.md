@@ -27,34 +27,61 @@ try {
     $Tpm = Get-Tpm
 
     if (-not $Tpm.TpmPresent -or -not $Tpm.TpmReady) {
-        throw "TPM is not present or not ready."
+        throw "TPM is not present or ready."
     }
 
     if (-not (Test-Path $Folder)) {
         New-Item -Path $Folder -ItemType Directory -Force | Out-Null
     }
 
+    # Read effective BitLocker policy.
+    $PolicyPath = "HKLM:\SOFTWARE\Policies\Microsoft\FVE"
+    $Policy = $null
+
+    if (Test-Path $PolicyPath) {
+        $Policy = Get-ItemProperty -Path $PolicyPath
+    }
+
+    $XtsPolicy = $null
+    $LegacyPolicy = $null
+
+    if ($Policy) {
+        $XtsPolicy = $Policy.EncryptionMethodWithXtsOs
+        $LegacyPolicy = $Policy.EncryptionMethod
+    }
+
+    Write-Output "Checking OS encryption policy..."
+
+    if ($null -ne $XtsPolicy) {
+        Write-Output "EncryptionMethodWithXtsOs = $XtsPolicy"
+
+        if ([int]$XtsPolicy -ne 7) {
+            throw "OS BitLocker policy is not XTS-AES 256. Set EncryptionMethodWithXtsOs to 7 through the authorized policy owner."
+        }
+    }
+    elseif ($null -ne $LegacyPolicy) {
+        throw "Legacy EncryptionMethod policy is configured as $LegacyPolicy, but EncryptionMethodWithXtsOs is not configured. Resolve the OS drive policy to XTS-AES 256 (7) before encryption."
+    }
+    else {
+        Write-Output "No explicit OS encryption method policy found. Requesting XTS-AES 256."
+    }
+
+    # Check current volume.
     $Volume = Get-BitLockerVolume -MountPoint $Drive
 
-    if ($Volume.VolumeStatus -eq "FullyEncrypted") {
-        Write-Output "Drive is already fully encrypted."
-    }
-    elseif ($Volume.VolumeStatus -eq "EncryptionInProgress") {
-        Write-Output "Encryption is already in progress."
-    }
-    elseif ($Volume.VolumeStatus -ne "FullyDecrypted") {
-        throw "Unexpected BitLocker state: $($Volume.VolumeStatus)"
+    if ($Volume.VolumeStatus -ne "FullyDecrypted" -and
+        $Volume.VolumeStatus -ne "EncryptionInProgress" -and
+        $Volume.VolumeStatus -ne "FullyEncrypted") {
+        throw "Unexpected volume state: $($Volume.VolumeStatus)"
     }
 
-    # Check existing Recovery Password protector.
-    $Volume = Get-BitLockerVolume -MountPoint $Drive
-
+    # Ensure Recovery Password protector exists.
     $Recovery = @($Volume.KeyProtector) |
         Where-Object { $_.KeyProtectorType -eq "RecoveryPassword" } |
         Select-Object -First 1
 
     if (-not $Recovery) {
-        Write-Output "Adding missing Recovery Password protector..."
+        Write-Output "Adding Recovery Password protector..."
         Add-BitLockerKeyProtector `
             -MountPoint $Drive `
             -RecoveryPasswordProtector `
@@ -64,7 +91,7 @@ try {
         Write-Output "Existing Recovery Password protector found."
     }
 
-    # Check existing TPM protector.
+    # Ensure TPM protector exists.
     $Volume = Get-BitLockerVolume -MountPoint $Drive
 
     $TpmProtector = @($Volume.KeyProtector) |
@@ -72,17 +99,17 @@ try {
         Select-Object -First 1
 
     if (-not $TpmProtector) {
-        Write-Output "Adding missing TPM protector..."
+        Write-Output "Adding TPM protector..."
         Add-BitLockerKeyProtector `
             -MountPoint $Drive `
             -TpmProtector `
             -ErrorAction Stop | Out-Null
     }
     else {
-        Write-Output "Existing TPM protector found. It will not be duplicated."
+        Write-Output "Existing TPM protector found. No duplicate will be added."
     }
 
-    # Retrieve Recovery Password without printing it.
+    # Retrieve Recovery Password.
     $Volume = Get-BitLockerVolume -MountPoint $Drive
 
     $Recovery = @($Volume.KeyProtector) |
@@ -101,13 +128,13 @@ try {
     )
 
     if (-not $PasswordMatch.Success) {
-        throw "Could not retrieve the Recovery Password from BitLocker."
+        throw "Could not retrieve the Recovery Password."
     }
 
     $RecoveryPassword = $PasswordMatch.Value
     $RecoveryId = $Recovery.KeyProtectorId
 
-    # Save the recovery key locally.
+    # Save recovery details locally.
     @(
         "ComputerName: $env:COMPUTERNAME"
         "Drive: $Drive"
@@ -119,18 +146,16 @@ try {
     & icacls.exe $KeyFile /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
 
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to restrict recovery file permissions."
+        throw "Could not restrict recovery file permissions."
     }
 
     Write-Output "Recovery key file saved: $KeyFile"
 
-    # Start encryption through WMI.
-    # EncryptionMethod 7 = XTS-AES 256.
-    # EncryptionFlags 0 = Full-volume encryption.
+    # Start or resume full-volume XTS-AES 256 encryption.
     $Volume = Get-BitLockerVolume -MountPoint $Drive
 
     if ($Volume.VolumeStatus -eq "FullyDecrypted") {
-        Write-Output "Starting full-volume XTS-AES 256 encryption using existing protectors..."
+        Write-Output "Starting full-volume XTS-AES 256 encryption..."
 
         $WmiVolume = Get-CimInstance `
             -Namespace "root\CIMV2\Security\MicrosoftVolumeEncryption" `
@@ -139,7 +164,7 @@ try {
             -ErrorAction Stop
 
         if (-not $WmiVolume) {
-            throw "BitLocker WMI volume instance was not found."
+            throw "BitLocker WMI volume instance not found."
         }
 
         $EncryptResult = Invoke-CimMethod `
@@ -147,21 +172,20 @@ try {
             -MethodName Encrypt `
             -Arguments @{
                 EncryptionMethod = [uint32]7
-                EncryptionFlags  = [uint32]0
+                EncryptionFlags = [uint32]0
             } `
             -ErrorAction Stop
 
-        if ($EncryptResult.ReturnValue -ne 0) {
-            throw ("WMI encryption failed. ReturnValue: " + $EncryptResult.ReturnValue)
+        if ([uint32]$EncryptResult.ReturnValue -ne 0) {
+            $Code = [uint32]$EncryptResult.ReturnValue
+            $HexCode = "0x{0:X8}" -f $Code
+            throw "WMI encryption failed. ReturnValue=$Code ($HexCode)"
         }
 
-        Write-Output "WMI encryption request accepted."
-    }
-    elseif ($Volume.VolumeStatus -eq "EncryptionInProgress") {
-        Write-Output "Encryption is already running. No duplicate request sent."
+        Write-Output "Encryption request accepted."
     }
     else {
-        Write-Output "Drive is already encrypted."
+        Write-Output "Drive is already encrypted or encryption is in progress."
     }
 
     $Final = Get-BitLockerVolume -MountPoint $Drive
@@ -171,7 +195,7 @@ try {
     Write-Output "Encryption Method: $($Final.EncryptionMethod)"
     Write-Output "Encryption Percentage: $($Final.EncryptionPercentage)"
     Write-Output "Protection Status: $($Final.ProtectionStatus)"
-    Write-Output "Recovery File: $KeyFile"
+    Write-Output "Recovery file: $KeyFile"
 
     Write-Output "BITLOCKER_RESULT=SUCCESS"
 }
@@ -184,7 +208,7 @@ catch {
 }
 '@
 
-Write-Output "Starting BitLocker operation on VM: $VMName"
+Write-Output "Starting BitLocker operation on $VMName"
 
 $Result = Invoke-AzVMRunCommand `
     -ResourceGroupName $ResourceGroupName `
@@ -210,7 +234,7 @@ $Succeeded = $Messages | Where-Object {
 }
 
 if ($Failed -or -not $Succeeded) {
-    throw "BitLocker operation failed. Check the guest output."
+    throw "BitLocker operation failed. Check guest output."
 }
 
 Write-Output "Runbook completed successfully."
