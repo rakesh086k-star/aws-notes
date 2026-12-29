@@ -1,11 +1,5 @@
-Get-Process *Dropbox* -ErrorAction SilentlyContinue
+reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager" /s | findstr /i "Dropbox"
 
 
 
-$Target = "C:\Users\Anirudh342849\Convex Dropbox"
-
-Test-Path -LiteralPath $Target
-
-
-
-fsutil reparsepoint query "C:\Users\Anirudh342849\Convex Dropbox"
+reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager" /s | findstr /i "Dropbox"
