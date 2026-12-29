@@ -170,3 +170,20 @@ Write-Host "Log File: $LogFile"
 Write-Host "Report File: $ReportFile"
 
 Write-Host "=====================================" -ForegroundColor Green
+
+
+
+
+
+
+cd C:\Temp
+
+Set-ExecutionPolicy -Scope Process Bypass -Force
+
+.\Remove-ConvexDropbox.ps1
+
+
+.\Remove-ConvexDropbox.ps1 -Execute
+
+
+
