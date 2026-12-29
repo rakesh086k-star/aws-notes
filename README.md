@@ -1,6 +1,6 @@
-Get-Content "C:\ProgramData\ConvexCleanup\Cleanup_20261229_164730.log" -Tail 100
+Get-Item -LiteralPath "C:\Users\Anirudh342849" -Force |
+Format-List FullName,Attributes,LinkType,Target
 
 
-
-
-Import-Csv "C:\ProgramData\ConvexCleanup\Report_20261229_164730.csv" | Format-List *
+Get-Item -LiteralPath "C:\Users\Anirudh342849\Convex Dropbox" -Force |
+Format-List FullName,Attributes,LinkType,Target
