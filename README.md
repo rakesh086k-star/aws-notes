@@ -1,32 +1,63 @@
-$Target = "C:\Users\Anirudh342849\Convex Dropbox"
 
-if (-not (Test-Path -LiteralPath $Target)) {
-    Write-Host "Folder already deleted." -ForegroundColor Yellow
-    return
-}
+$Profiles = Get-CimInstance Win32_UserProfile |
+    Where-Object {
+        $_.Special -eq $false -and
+        $_.LocalPath -like "C:\Users\*"
+    }
 
-$Empty = Join-Path $env:TEMP ("Empty_" + [guid]::NewGuid())
+$Empty = Join-Path $env:TEMP ("ConvexEmpty_" + [guid]::NewGuid())
 
 New-Item -ItemType Directory -Path $Empty -Force | Out-Null
 
-Write-Host "Deleting Convex Dropbox contents..." -ForegroundColor Yellow
+$Results = @()
 
-robocopy $Empty $Target /MIR /R:1 /W:1 /XJ /NP
+foreach ($Profile in $Profiles) {
 
-$RC = $LASTEXITCODE
-
-if ($RC -ge 8) {
-    Write-Host "Deletion incomplete. Robocopy code: $RC" -ForegroundColor Red
-}
-else {
-    Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction Stop
+    $Target = Join-Path $Profile.LocalPath "Convex Dropbox"
 
     if (Test-Path -LiteralPath $Target) {
-        Write-Host "Folder still exists." -ForegroundColor Red
-    }
-    else {
-        Write-Host "SUCCESS: Convex Dropbox deleted from this machine." -ForegroundColor Green
+
+        Write-Host "Found: $Target" -ForegroundColor Yellow
+
+        try {
+            robocopy $Empty $Target /MIR /R:1 /W:1 /XJ /NP /NFL /NDL
+
+            $RC = $LASTEXITCODE
+
+            if ($RC -ge 8) {
+                throw "Robocopy failed. Exit code: $RC"
+            }
+
+            Remove-Item -LiteralPath $Target -Force -ErrorAction Stop
+
+            if (Test-Path -LiteralPath $Target) {
+                throw "Folder still exists."
+            }
+
+            Write-Host "SUCCESS: $Target" -ForegroundColor Green
+
+            $Results += [PSCustomObject]@{
+                Username = Split-Path $Profile.LocalPath -Leaf
+                Status   = "Deleted"
+            }
+        }
+        catch {
+            Write-Host "FAILED: $Target - $($_.Exception.Message)" -ForegroundColor Red
+
+            $Results += [PSCustomObject]@{
+                Username = Split-Path $Profile.LocalPath -Leaf
+                Status   = "Failed"
+            }
+        }
     }
 }
 
 Remove-Item -LiteralPath $Empty -Force -ErrorAction SilentlyContinue
+
+Write-Host "`n========== CLEANUP SUMMARY ==========" -ForegroundColor Cyan
+
+$Results | Format-Table -AutoSize
+
+if ($Results.Count -eq 0) {
+    Write-Host "No Convex Dropbox folder found." -ForegroundColor Yellow
+}
