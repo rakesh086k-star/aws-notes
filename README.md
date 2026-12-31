@@ -1,2 +1,4 @@
 Get-AppxPackage -AllUsers -Name Microsoft.WindowsNotepad |
-Select-Object Name, Version, PackageFullName
+ForEach-Object {
+    Remove-AppxPackage -Package $_.PackageFullName -AllUsers
+}
